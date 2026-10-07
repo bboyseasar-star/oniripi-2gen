@@ -2,6 +2,9 @@
 .claude/
 AGENTS.md
 CLAUDE.md
+_削除OK/
+ANSWER_QA.md
+LEGAL_REVIEW.md
 
 # === Secrets & Credentials (added by hina) ===
 .env

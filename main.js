@@ -25,43 +25,116 @@ const screens = { start:$('screen-start'), quiz:$('screen-quiz'), result:$('scre
 function show(name){ Object.values(screens).forEach(s=>s.classList.remove('active')); screens[name].classList.add('active'); }
 function typeset(el){ if(window.MathJax&&MathJax.typesetPromise) MathJax.typesetPromise(el?[el]:undefined).catch(()=>{}); }
 
-/* ===== LaTeX → 数値 ===== */
-function latexToNumber(latex){
-  if(latex==null) return NaN;
-  let s = String(latex).replace(/\s+/g,'');
-  s = s.replace(/\\left|\\right|\\,|\\!|\\;|\\cdot|\\mleft|\\mright/g,'');
-  s = s.replace(/[−ー–—]/g,'-').replace(/[＋]/g,'+');
-  let m = s.match(/^(-?)\\d?frac\{(-?\d+)\}\{(-?\d+)\}$/);
-  if(m){ const sign=m[1]==='-'?-1:1; return sign*(parseFloat(m[2])/parseFloat(m[3])); }
-  m = s.match(/^(-?\d+)\/(-?\d+)$/);
-  if(m){ return parseFloat(m[1])/parseFloat(m[2]); }
-  if(/^-?\d+(\.\d+)?$/.test(s)) return parseFloat(s);
-  return NaN;
+/* ===== LaTeX → 有理数・1次式 ===== */
+// MathLiveの表記だけを整える。乗算記号や未知の文字は消して採点しない。
+function normalizeLatex(latex){
+  return String(latex??'').replace(/[！-～]/g,c=>String.fromCharCode(c.charCodeAt(0)-0xFEE0))
+    .replace(/[−ー–—]/g,'-').replace(/\\(?:dfrac|tfrac)(?![A-Za-z])/g,'\\frac')
+    .replace(/\\lbrack(?![A-Za-z])/g,'[').replace(/\\rbrack(?![A-Za-z])/g,']')
+    .replace(/\\(?:left|right|mleft|mright)(?=\s*[()[\]{}|.])/g,'')
+    .replace(/\\[,!;: ]/g,'').replace(/\\(?:cdot|times)(?![A-Za-z])/g,'*')
+    .replace(/\\div(?![A-Za-z])/g,'/').replace(/\\frac(?![A-Za-z])\s+x/g,'\\frac{x}').replace(/\s+/g,'');
 }
-// 1次式 y=ax+b を解析して {a,b} を返す（記述式の式全体採点用）
-function safeNum(str){
-  str=String(str).replace(/^\+/,'');
-  if(/^[-+()\d/.]+$/.test(str) && str!==''){ try{ return Function('return ('+str+')')(); }catch(e){ return NaN; } }
-  return NaN;
+function rational(n,d=1n){
+  if(d===0n) throw new Error('zero denominator');
+  if(d<0n){ n=-n; d=-d; }
+  let a=n<0n?-n:n,b=d;
+  while(b){ const t=a%b; a=b; b=t; }
+  const g=a||1n;
+  return {n:n/g,d:d/g};
+}
+function ratAdd(a,b){ return rational(a.n*b.d+b.n*a.d,a.d*b.d); }
+function ratMul(a,b){ return rational(a.n*b.n,a.d*b.d); }
+function ratNeg(a){ return {n:-a.n,d:a.d}; }
+function ratSame(a,b){ return a.n===b.n&&a.d===b.d; }
+function constant(r){ return {a:rational(0n),b:r}; }
+function linearAdd(a,b){ return {a:ratAdd(a.a,b.a),b:ratAdd(a.b,b.b)}; }
+function linearNeg(v){ return {a:ratNeg(v.a),b:ratNeg(v.b)}; }
+function linearMul(a,b){
+  if(a.a.n!==0n&&b.a.n!==0n) throw new Error('nonlinear product');
+  return {a:ratAdd(ratMul(a.a,b.b),ratMul(a.b,b.a)),b:ratMul(a.b,b.b)};
+}
+function linearDiv(a,b){
+  if(b.a.n!==0n||b.b.n===0n) throw new Error('invalid divisor');
+  const inv=rational(b.b.d,b.b.n);
+  return {a:ratMul(a.a,inv),b:ratMul(a.b,inv)};
+}
+// 再帰下降で入力全体を読む。Function/evalや部分一致での式評価はしない。
+function parseExpression(source){
+  if(!source||source.length>512) return null;
+  let pos=0;
+  function number(token){
+    const [whole,decimal='']=token.split('.');
+    return rational(BigInt((whole||'0')+decimal),10n**BigInt(decimal.length));
+  }
+  function expression(){
+    let v=product();
+    while(source[pos]==='+'||source[pos]==='-'){
+      const op=source[pos++],r=product();
+      v=linearAdd(v,op==='-'?linearNeg(r):r);
+    }
+    return v;
+  }
+  function product(){
+    let v=unary();
+    while(pos<source.length){
+      const ch=source[pos];
+      if(ch==='*'||ch==='/'){
+        pos++; const r=unary(); v=ch==='*'?linearMul(v,r):linearDiv(v,r);
+      }else if(ch==='x'||ch==='('||ch==='['||ch==='{'||(source.startsWith('\\frac',pos)&&!/[A-Za-z]/.test(source[pos+5]||''))){
+        v=linearMul(v,unary());
+      }else break;
+    }
+    return v;
+  }
+  function unary(){
+    if(source[pos]==='+'){ pos++; return unary(); }
+    if(source[pos]==='-'){ pos++; return linearNeg(unary()); }
+    return atom();
+  }
+  function group(open,close){
+    if(source[pos++]!==open) throw new Error('missing group');
+    const v=expression();
+    if(source[pos++]!==close) throw new Error('unclosed group');
+    return v;
+  }
+  function fractionArg(){
+    if(source[pos]==='{') return group('{','}');
+    // TeXの省略表記 \frac12 の各引数は1文字。多桁は中括弧が必要。
+    if(/[0-9]/.test(source[pos]||'')) return constant(number(source[pos++]));
+    if(source[pos]==='x'){ pos++; return {a:rational(1n),b:rational(0n)}; }
+    throw new Error('missing fraction argument');
+  }
+  function atom(){
+    if(source[pos]==='(') return group('(',')');
+    if(source[pos]==='[') return group('[',']');
+    if(source[pos]==='{') return group('{','}');
+    if((source.startsWith('\\frac',pos)&&!/[A-Za-z]/.test(source[pos+5]||''))){
+      pos+=5; const numerator=fractionArg(),denominator=fractionArg();
+      return linearDiv(numerator,denominator);
+    }
+    if(source[pos]==='x'){ pos++; return {a:rational(1n),b:rational(0n)}; }
+    const m=source.slice(pos).match(/^(?:\d+(?:\.\d*)?|\.\d+)/);
+    if(m){ pos+=m[0].length; return constant(number(m[0])); }
+    throw new Error('unexpected input');
+  }
+  try{ const v=expression(); return pos===source.length?v:null; }catch(_){ return null; }
+}
+function latexToNumber(latex){
+  const v=parseExpression(normalizeLatex(latex));
+  if(!v||v.a.n!==0n) return NaN;
+  const n=Number(v.b.n)/Number(v.b.d);
+  return Number.isFinite(n)?n:NaN;
 }
 function parseLinear(latex){
-  let s=String(latex||'');
-  s=s.replace(/\\dfrac/g,'\\frac').replace(/\\left|\\right|\\!|\\,|\\;|\\cdot|\\mleft|\\mright/g,'');
-  s=s.replace(/\s+/g,'').replace(/[−ー–—]/g,'-').replace(/[＝]/g,'=').replace(/[＋]/g,'+');
-  const eq=s.indexOf('=');
-  if(eq>=0) s=s.slice(eq+1);
-  s=s.replace(/\\frac\{(-?\d+)\}\{(-?\d+)\}/g,'($1/$2)');
-  let a, rest;
-  const m=s.match(/([+-]?)(\((?:-?\d+\/-?\d+)\)|\d+\.?\d*)?x/);
-  if(m){
-    const sign=m[1]==='-'?-1:1;
-    const coef=m[2];
-    a=(coef===undefined||coef==='')?sign*1:sign*safeNum(coef);
-    rest=s.replace(m[0],'');
-  }else{ a=0; rest=s; }
-  rest=rest.replace(/^\+/,'');
-  const b=(rest===''||rest==='+'||rest==='-')?0:safeNum(rest);
-  return {a,b};
+  const s=normalizeLatex(latex);
+  // 問題で指定された y= の左辺も照合し、式の一部だけを拾わない。
+  if(!s.startsWith('y=')||s.indexOf('=',2)!==-1) return null;
+  return parseExpression(s.slice(2));
+}
+function equationsEqual(input,expected){
+  const actual=parseLinear(input),correct=parseLinear(expected);
+  return !!actual&&!!correct&&ratSame(actual.a,correct.a)&&ratSame(actual.b,correct.b);
 }
 
 /* ===== レベル選択 ===== */
@@ -90,7 +163,7 @@ function buildFields(q){
     const mf=document.createElement('math-field'); mf.setAttribute('virtual-keyboard-mode','off');
     wrap.appendChild(mf); row.appendChild(wrap);
     mf.addEventListener('focus',()=>{ lastFocused=mf; });
-    mf.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); if(!locked) submit(); } });
+    mf.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); if(!locked) submit(); } },{capture:true});
     forceHalfWidth(mf);
     fields.push(mf); lastFocused=mf;
     delete note.dataset.orig;
@@ -103,7 +176,7 @@ function buildFields(q){
     wrap.appendChild(mf); row.appendChild(wrap);
     if(inp.after){ const sp=document.createElement('span'); sp.className='ans-fix'; sp.innerHTML=inp.after; row.appendChild(sp); }
     mf.addEventListener('focus',()=>{ lastFocused=mf; });
-    mf.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); if(!locked) submit(); } });
+    mf.addEventListener('keydown',e=>{ if(e.key==='Enter'&&!e.isComposing){ e.preventDefault(); if(!locked) submit(); } },{capture:true});
     forceHalfWidth(mf);
     fields.push(mf);
   });
@@ -124,16 +197,9 @@ document.querySelector('.helper-keys').addEventListener('click',e=>{
 function forceHalfWidth(f){
   if(!f) return;
   f.setAttribute('inputmode','latin');
-  f.addEventListener('compositionend',ev=>{
-    const data=ev.data;
-    if(data){
-      const c=data.replace(/[０-９]/g,s=>String.fromCharCode(s.charCodeAt(0)-0xFEE0))
-        .replace(/[ａ-ｚ]/g,s=>String.fromCharCode(s.charCodeAt(0)-0xFEE0))
-        .replace(/[Ａ-Ｚ]/g,s=>String.fromCharCode(s.charCodeAt(0)-0xFEE0))
-        .replace(/[＋]/g,'+').replace(/[－ー−]/g,'-').replace(/[／]/g,'/');
-      f.value=''; f.insert(c);
-    }
-  });
+  // IMEの確定文字は式の一部分。compositionendで欄全体を置換すると、
+  // 先に入力した y= や係数が消える。確定とカレットはMathLiveに任せ、
+  // 全角・半角の差は採点時のnormalizeLatexで吸収する。
   f.addEventListener('focus',()=>{
     f.setAttribute('inputmode','latin');
     const sh=f.shadowRoot; if(sh){ const ta=sh.querySelector('textarea'); if(ta){ ta.setAttribute('inputmode','latin'); ta.setAttribute('autocorrect','off'); ta.setAttribute('lang','en'); } }
@@ -173,9 +239,7 @@ function submit(){
   if(q.mode==='equation'){
     const val=getVal(fields[0]);
     if(!val||!val.trim()){ flashNote('式を入力してね！'); return; }
-    const hasYEquation=/y\s*=/.test(String(val).replace(/\\/g,''));
-    const pr=hasYEquation ? parseLinear(val) : null;
-    const ok = hasYEquation && pr && !isNaN(pr.a) && !isNaN(pr.b) && Math.abs(pr.a-q.answers[0])<1e-9 && Math.abs(pr.b-q.answers[1])<1e-9;
+    const ok = equationsEqual(val,q.answerLatex);
     finishQuestion(ok,[val]);
     return;
   }
@@ -183,7 +247,7 @@ function submit(){
   if(userVals.some(v=>!v||!v.trim())){ flashNote('全部のマスを入力してね！'); return; }
   const ok = q.answers.every((a,i)=>{
     const v=latexToNumber(userVals[i]);
-    return !isNaN(v) && Math.abs(v-a)<1e-9;
+    return Number.isFinite(v) && Math.abs(v-a)<1e-9;
   });
   finishQuestion(ok, userVals);
 }
